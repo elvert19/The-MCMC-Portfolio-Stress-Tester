@@ -262,30 +262,54 @@ def run_pipeline(
     calm_w   = CALM_WEIGHTS[:n_assets]   / CALM_WEIGHTS[:n_assets].sum()
     crisis_w = CRISIS_WEIGHTS[:n_assets] / CRISIS_WEIGHTS[:n_assets].sum()
 
-    vix_raw     = yf.download(
+    vix_raw = yf.download(
         "^VIX", start=start, end=end,
         auto_adjust=True, progress=False,
         interval="1d",
     )
-    vix_close   = _safe_series(vix_raw["Close"], "VIX")
+    vix_close = _safe_series(vix_raw["Close"], "VIX")
+
+    if vix_close.empty:
+        raise ValueError(
+            "VIX data returned empty. Check your date range and internet connection."
+        )
 
     if interval == "1h":
         vix_daily = vix_close.copy()
-        hourly_idx = returns.index.normalize() if hasattr(returns.index, 'normalize') \
-                     else pd.DatetimeIndex([d.date() for d in returns.index])
-        vix_close = pd.Series(
-            [vix_daily.asof(pd.Timestamp(str(d)[:10]))
-             for d in returns.index],
-            index=returns.index,
-            name="VIX",
-        )
-    else:
-        vix_close = vix_close.reindex(returns.index).ffill()
+        vix_daily.index = pd.to_datetime(vix_daily.index).tz_localize(None) \
+                          if vix_daily.index.tz is None \
+                          else pd.to_datetime(vix_daily.index).tz_convert(None)
+        vix_daily.index = vix_daily.index.normalize()
 
-    vix_aligned = vix_close.dropna()
+        ret_dates_normalized = pd.to_datetime(
+            [str(d)[:10] for d in returns.index]
+        )
+        vix_mapped = [
+            vix_daily.asof(d) if d >= vix_daily.index[0] else np.nan
+            for d in ret_dates_normalized
+        ]
+        vix_close = pd.Series(vix_mapped, index=returns.index, name="VIX")
+    else:
+        vix_close = vix_close.reindex(returns.index, method="ffill")
+
+    vix_aligned = vix_close.ffill().dropna()
+
+    if len(vix_aligned) == 0:
+        raise ValueError(
+            "VIX alignment produced 0 rows. "
+            "In hourly mode yfinance only provides 60 days — "
+            "switch to daily mode for longer date ranges."
+        )
+
     returns     = returns.reindex(vix_aligned.index).dropna()
     vix_aligned = vix_aligned.reindex(returns.index).dropna()
     returns     = returns.reindex(vix_aligned.index).dropna()
+
+    if len(vix_aligned) < 10:
+        raise ValueError(
+            f"Only {len(vix_aligned)} aligned rows after processing. "
+            "Not enough data to fit HMM — use a wider date range."
+        )
 
     hmm, crisis_state, calm_state = _fit_hmm(vix_aligned.values)
     states = hmm.predict(vix_aligned.values.reshape(-1, 1))
